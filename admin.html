@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin panel</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="./" id="brand">Game status</a>
+      <nav><a href="./">Back to site</a></nav>
+    </header>
+
+    <main id="main" style="padding: 32px 0 64px;">
+      <p class="muted">Loading…</p>
+    </main>
+  </div>
+
+<script type="module">
+import { sb, $, h, timeAgo, getProfile, roleBadge } from "./common.js";
+import { SUPABASE_URL, GAME_NAME } from "./config.js";
+
+$("#brand").textContent = GAME_NAME;
+const main = $("#main");
+const ENDPOINT = `${SUPABASE_URL}/functions/v1/game-api`;
+
+const me = await getProfile();
+
+if (!me) {
+  main.replaceChildren(
+    h("h1", {}, "Admin panel"),
+    h("p", {}, "Sign in on the ", h("a", { href: "./" }, "home page"), " with an admin account to continue.")
+  );
+} else if (me.role !== "admin" && me.role !== "owner") {
+  main.replaceChildren(
+    h("h1", {}, "No access"),
+    h("p", {}, "This account isn't an admin. Ask the game owner to give you access.")
+  );
+} else {
+  build();
+}
+
+function build() {
+  const isOwner = me.role === "owner";
+  const connection = h("section", { class: "panel" });
+  const players = h("section", { class: "panel" });
+  const accounts = h("section", { class: "panel" });
+
+  main.replaceChildren(
+    h("h1", { style: "font-family: var(--display); margin: 0 0 24px;" }, "Admin panel"),
+    connection, players, accounts
+  );
+
+  /* ----- Game connection ----- */
+  let revealed = null; // a newly created key, shown once
+
+  async function loadConnection() {
+    const { data: keys, error } = await sb.from("game_keys").select("*").order("created_at", { ascending: false });
+    connection.replaceChildren(h("h2", {}, "Game connection"));
+    if (error) { connection.append(h("p", { class: "msg err" }, error.message)); return; }
+
+    const lastUse = keys.filter((k) => !k.revoked_at && k.last_used_at)
+      .map((k) => new Date(k.last_used_at).getTime()).sort((a, b) => b - a)[0];
+    const connected = lastUse && Date.now() - lastUse < 120000;
+
+    connection.append(
+      h("div", { class: "status-line" },
+        h("span", { class: connected ? "dot live" : "dot", "aria-hidden": "true" }),
+        h("strong", {}, connected ? "Game connected" : "Game not connected"),
+        h("span", { class: "muted" }, lastUse ? `Last contact ${timeAgo(new Date(lastUse).toISOString())}` : "No contact yet")
+      ),
+      h("p", { class: "muted" }, "Game endpoint: ", h("code", {}, ENDPOINT))
+    );
+
+    if (revealed) {
+      connection.append(
+        h("p", {}, h("strong", {}, "Copy your new key now. It won't be shown again.")),
+        h("div", { class: "keybox" }, revealed),
+        h("p", {}, h("button", {
+          type: "button", class: "secondary",
+          onclick: async (e) => { await navigator.clipboard.writeText(revealed); e.target.textContent = "Copied"; },
+        }, "Copy key"))
+      );
+    }
+
+    const nameInput = h("input", { type: "text", placeholder: "Key name, e.g. Main game", required: true, maxlength: "60", "aria-label": "Key name" });
+    const msg = h("p", { class: "msg", role: "status" });
+    connection.append(h("form", {
+      style: "grid-template-columns: 1fr auto; align-items: start;",
+      onsubmit: async (e) => {
+        e.preventDefault();
+        const { data, error } = await sb.rpc("create_game_key", { key_name: nameInput.value.trim() });
+        if (error) { msg.className = "msg err"; msg.textContent = error.message; return; }
+        revealed = data;
+        loadConnection();
+      },
+    }, nameInput, h("button", { type: "submit" }, "Create key"), msg));
+
+    if (!keys.length) {
+      connection.append(h("p", { class: "empty" }, "No keys yet. Create one, then paste it into the game script."));
+      return;
+    }
+
+    connection.append(h("div", { class: "table-scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, ...["Name", "Created", "Last used", "Status", ""].map((t) => h("th", {}, t)))),
+      h("tbody", {}, keys.map((k) => h("tr", {},
+        h("td", {}, k.name),
+        h("td", {}, timeAgo(k.created_at)),
+        h("td", {}, k.last_used_at ? timeAgo(k.last_used_at) : "never"),
+        h("td", {}, k.revoked_at ? "Revoked" : "Active"),
+        h("td", {}, k.revoked_at ? null : h("button", {
+          type: "button", class: "danger",
+          onclick: async () => {
+            if (!confirm(`Revoke "${k.name}"? Any game using it will stop reporting.`)) return;
+            await sb.from("game_keys").update({ revoked_at: new Date().toISOString() }).eq("id", k.id);
+            loadConnection();
+          },
+        }, "Revoke"))
+      )))
+    )));
+  }
+
+  /* ----- Live players ----- */
+  async function loadPlayers() {
+    const { data, error } = await sb.rpc("get_player_status");
+    players.replaceChildren(h("h2", {}, "Live players"));
+    if (error) { players.append(h("p", { class: "msg err" }, error.message)); return; }
+    const rows = data.filter((p) => p.is_active);
+    if (!rows.length) { players.append(h("p", { class: "empty" }, "No one is in the game right now.")); return; }
+    players.append(h("ul", { class: "roster" }, rows.map((p) => h("li", {},
+      h("span", { class: "dot live", "aria-hidden": "true" }),
+      h("span", { class: "name" }, p.roblox_username),
+      p.is_owner ? h("span", { class: "badge badge-owner" }, "Owner") : null,
+      h("span", { class: "when" }, `Roblox ID ${p.roblox_user_id}`)
+    ))));
+  }
+
+  /* ----- Accounts ----- */
+  async function loadAccounts() {
+    const { data, error } = await sb.from("profiles").select("*").order("created_at", { ascending: false }).limit(200);
+    accounts.replaceChildren(h("h2", {}, "Accounts"));
+    if (error) { accounts.append(h("p", { class: "msg err" }, error.message)); return; }
+
+    accounts.append(h("div", { class: "table-scroll" }, h("table", {},
+      h("thead", {}, h("tr", {}, ...["Name", "Roblox", "Joined", "Role"].map((t) => h("th", {}, t)))),
+      h("tbody", {}, data.map((p) => {
+        let roleCell;
+        if (isOwner && p.role !== "owner") {
+          const sel = h("select", {
+            "aria-label": `Role for ${p.username || "account"}`,
+            onchange: async () => {
+              const { error } = await sb.rpc("set_user_role", { target: p.id, new_role: sel.value });
+              if (error) alert(error.message);
+              loadAccounts();
+            },
+          },
+            h("option", { value: "player", selected: p.role === "player" }, "Player"),
+            h("option", { value: "admin", selected: p.role === "admin" }, "Admin"));
+          roleCell = sel;
+        } else {
+          roleCell = roleBadge(p.role) || "Player";
+        }
+        return h("tr", {},
+          h("td", {}, p.username || "(no name)"),
+          h("td", {}, p.roblox_username || "Not linked"),
+          h("td", {}, timeAgo(p.created_at)),
+          h("td", {}, roleCell)
+        );
+      }))
+    )));
+    if (!isOwner) accounts.append(h("p", { class: "muted" }, "Only the owner can change roles."));
+  }
+
+  loadConnection();
+  loadPlayers();
+  loadAccounts();
+  setInterval(loadPlayers, 10000);
+  setInterval(() => { if (!revealed) loadConnection(); }, 15000);
+}
+</script>
+</body>
+</html>

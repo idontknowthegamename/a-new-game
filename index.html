@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Game status</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,700;12..96,800&family=Instrument+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div class="wrap">
+    <header class="top">
+      <a class="brand" href="./" id="brand">Game status</a>
+      <nav id="nav"></nav>
+    </header>
+
+    <section class="hero">
+      <h1 id="count">Checking the game…</h1>
+      <p id="updated" aria-live="polite"></p>
+    </section>
+
+    <div class="grid">
+      <section class="panel" aria-labelledby="roster-h">
+        <h2 id="roster-h">Players</h2>
+        <ul class="roster" id="roster"></ul>
+      </section>
+
+      <section class="panel" id="account" aria-live="polite"></section>
+    </div>
+  </div>
+
+<script type="module">
+import { sb, $, h, timeAgo, getProfile, roleBadge } from "./common.js";
+import { GAME_NAME } from "./config.js";
+
+document.title = `${GAME_NAME} status`;
+$("#brand").textContent = GAME_NAME;
+
+/* ---------- Live roster ---------- */
+let lastLoad = 0;
+
+async function loadRoster() {
+  const { data, error } = await sb.rpc("get_player_status");
+  const list = $("#roster");
+  list.replaceChildren();
+
+  if (error) {
+    list.append(h("li", { class: "empty" }, "Couldn't load players. Try refreshing the page."));
+    return;
+  }
+
+  const active = data.filter((p) => p.is_active);
+  $("#count").textContent =
+    active.length === 1 ? "1 player in game" : `${active.length} players in game`;
+  lastLoad = Date.now();
+
+  if (!data.length) {
+    list.append(h("li", { class: "empty" },
+      "No one has joined yet. Players appear here within about 30 seconds of joining the game."));
+    return;
+  }
+
+  for (const p of data.slice(0, 60)) {
+    list.append(h("li", {},
+      h("span", { class: p.is_active ? "dot live" : "dot", "aria-hidden": "true" }),
+      h("span", { class: "name" }, p.roblox_username),
+      p.is_owner ? h("span", { class: "badge badge-owner" }, "Owner") : null,
+      h("span", { class: "when" }, p.is_active ? "In game" : `Seen ${timeAgo(p.last_seen)}`)
+    ));
+  }
+}
+
+function tickUpdated() {
+  if (lastLoad) $("#updated").textContent = `Updated ${timeAgo(new Date(lastLoad).toISOString())}`;
+}
+
+loadRoster();
+setInterval(loadRoster, 10000);
+setInterval(tickUpdated, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) loadRoster(); });
+
+/* ---------- Account ---------- */
+let mode = "signin";
+
+function authForm() {
+  const msg = h("p", { class: "msg", role: "status" });
+  const email = h("input", { type: "email", id: "email", autocomplete: "email", required: true });
+  const password = h("input", {
+    type: "password", id: "password", required: true, minlength: "8",
+    autocomplete: mode === "signin" ? "current-password" : "new-password",
+  });
+  const submit = h("button", { type: "submit" }, mode === "signin" ? "Sign in" : "Create account");
+
+  const form = h("form", {
+    onsubmit: async (e) => {
+      e.preventDefault();
+      submit.disabled = true;
+      msg.className = "msg";
+      msg.textContent = "";
+      const creds = { email: email.value.trim(), password: password.value };
+      const { data, error } = mode === "signin"
+        ? await sb.auth.signInWithPassword(creds)
+        : await sb.auth.signUp({ ...creds, options: { emailRedirectTo: location.href.split("#")[0] } });
+      submit.disabled = false;
+      if (error) { msg.className = "msg err"; msg.textContent = error.message; return; }
+      if (mode === "signup" && !data.session) {
+        msg.className = "msg ok";
+        msg.textContent = "Check your email and click the confirmation link, then sign in.";
+      }
+    },
+  },
+    h("label", {}, "Email", email),
+    h("label", {}, "Password (8+ characters)", password),
+    submit,
+    msg
+  );
+
+  const toggle = h("button", {
+    type: "button", class: "link",
+    onclick: () => { mode = mode === "signin" ? "signup" : "signin"; renderAccount(); },
+  }, mode === "signin" ? "New here? Create an account" : "Have an account? Sign in");
+
+  return [h("h2", {}, mode === "signin" ? "Sign in" : "Create account"), form, h("p", {}, toggle)];
+}
+
+function linkSection(profile) {
+  if (profile.roblox_user_id) {
+    return h("p", {}, "Roblox account: ", h("strong", {}, profile.roblox_username || profile.roblox_user_id));
+  }
+  const out = h("div", {});
+  const btn = h("button", {
+    type: "button",
+    onclick: async () => {
+      btn.disabled = true;
+      const { data, error } = await sb.rpc("create_link_code");
+      btn.disabled = false;
+      out.replaceChildren();
+      if (error) { out.append(h("p", { class: "msg err" }, error.message)); return; }
+      out.append(
+        h("div", { class: "code" }, data),
+        h("p", { class: "muted" }, "Join the game and type this in chat. The code expires in 10 minutes."),
+        h("p", {}, h("strong", {}, `/link ${data}`))
+      );
+    },
+  }, "Link my Roblox account");
+  return h("div", {}, h("p", { class: "muted" }, "Your Roblox account isn't linked yet."), btn, out);
+}
+
+async function renderAccount() {
+  const box = $("#account");
+  const nav = $("#nav");
+  box.replaceChildren();
+  nav.replaceChildren();
+
+  const profile = await getProfile();
+  if (!profile) { box.append(...authForm()); return; }
+
+  const isStaff = profile.role === "admin" || profile.role === "owner";
+  if (isStaff) nav.append(h("a", { href: "admin.html" }, "Admin panel"));
+
+  box.append(
+    h("h2", {}, "Your account"),
+    h("p", {}, profile.email, " ", roleBadge(profile.role)),
+    linkSection(profile),
+    h("p", {}, h("button", {
+      type: "button", class: "secondary",
+      onclick: async () => { await sb.auth.signOut(); },
+    }, "Sign out"))
+  );
+}
+
+sb.auth.onAuthStateChange(() => { renderAccount(); });
+renderAccount();
+</script>
+</body>
+</html>
